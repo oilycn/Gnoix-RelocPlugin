@@ -2,6 +2,7 @@ import CoreLocation
 import Foundation
 import MapKit
 import SwiftUI
+import UIKit
 
 struct RelocPlace: Identifiable {
     let id = UUID()
@@ -11,7 +12,7 @@ struct RelocPlace: Identifiable {
 }
 
 @MainActor
-final class RelocViewModel: ObservableObject {
+final class RelocViewModel: NSObject, ObservableObject {
     @Published var targetWGS84 = CLLocationCoordinate2D(latitude: 39.9042, longitude: 116.4074)
     @Published var altitude: Double = 10
     @Published var isRunning = false
@@ -36,17 +37,27 @@ final class RelocViewModel: ObservableObject {
     @Published var distanceToTarget: CLLocationDistance?
     /// 当前定位权限（when_in_use 在后台会被系统停掉外设订阅）
     @Published var authorizationStatus: CLAuthorizationStatus = .notDetermined
+    /// 地图居中到目标点的触发计数器
+    @Published var recenterTargetToken = 0
+    /// 地图居中到当前位置的触发计数器
+    @Published var recenterUserToken = 0
+    /// 轻提示文案（例如“已复制代理规则”）
+    @Published var toastMessage: String?
 
     private var session: AccessoryLocationSession?
     private var keepAlive: BackgroundKeepAlive?
     private var activeSearch: MKLocalSearch?
     private var lastNudgeAt: TimeInterval = 0
+    private var subscriptionActivated = false
+    private let userLocator = CLLocationManager()
+    private var pendingUserCenter = false
 
     private let targetLatKey = "gnoix.reloc.target.lat"
     private let targetLonKey = "gnoix.reloc.target.lon"
     private let targetAltKey = "gnoix.reloc.target.alt"
 
-    init() {
+    override init() {
+        super.init()
         let defaults = UserDefaults.standard
         let lat = defaults.object(forKey: targetLatKey) as? Double
         let lon = defaults.object(forKey: targetLonKey) as? Double
@@ -56,6 +67,9 @@ final class RelocViewModel: ObservableObject {
         if defaults.object(forKey: targetAltKey) != nil {
             altitude = defaults.double(forKey: targetAltKey)
         }
+        userLocator.delegate = self
+        userLocator.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        authorizationStatus = userLocator.authorizationStatus
     }
 
     var coordinateText: String {
@@ -65,6 +79,81 @@ final class RelocViewModel: ObservableObject {
     func refreshCredentials() {
         credentialStatus = RelocCredentialStore.shared.statusText
         hasCredentials = RelocCredentialStore.shared.hasCredentials
+        authorizationStatus = keepAlive?.authorizationStatus ?? userLocator.authorizationStatus
+    }
+
+    func showToast(_ message: String) {
+        toastMessage = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+            if self?.toastMessage == message {
+                self?.toastMessage = nil
+            }
+        }
+    }
+
+    func recenterOnTarget() {
+        recenterTargetToken += 1
+    }
+
+    func recenterOnUser() {
+        let status = userLocator.authorizationStatus
+        authorizationStatus = status
+        if status == .notDetermined {
+            pendingUserCenter = true
+            userLocator.requestWhenInUseAuthorization()
+            return
+        }
+        if status == .denied || status == .restricted {
+            showToast("请先开启定位权限")
+            openAppLocationSettings()
+            return
+        }
+        if let loc = userLocator.location, realCoordinate == nil {
+            realCoordinate = loc.coordinate
+            recalculateDistance()
+        }
+        recenterUserToken += 1
+        // 若未在运行虚拟定位，顺便触发一次单次定位确保蓝点最新
+        if !isRunning {
+            pendingUserCenter = true
+            userLocator.requestLocation()
+        }
+    }
+
+    func openAppLocationSettings() {
+        keepAlive?.beginTransientBackgroundBridge(reason: "Reloc.OpenAppSettings")
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
+    }
+
+    func openSystemLocationServices() {
+        keepAlive?.beginTransientBackgroundBridge(reason: "Reloc.OpenLocationServices")
+        let candidates = [
+            "App-Prefs:Privacy&path=LOCATION",
+            "App-prefs:root=Privacy&path=LOCATION",
+            UIApplication.openSettingsURLString
+        ]
+        openFirstSupportedURL(candidates, index: 0)
+    }
+
+    private func openFirstSupportedURL(_ list: [String], index: Int) {
+        guard index < list.count, let url = URL(string: list[index]) else { return }
+        UIApplication.shared.open(url, options: [:]) { [weak self] success in
+            if !success {
+                Task { @MainActor in
+                    self?.openFirstSupportedURL(list, index: index + 1)
+                }
+            }
+        }
+    }
+
+    func copyProxyRules() {
+        let rules = """
+        DOMAIN,gs-loc.apple.com,REJECT
+        DOMAIN,gs-loc-cn.apple.com,REJECT
+        """
+        UIPasteboard.general.string = rules
+        showToast("已复制远距离屏蔽规则")
     }
 
     func setTarget(latitude: Double, longitude: Double, fromMap: Bool) {
@@ -107,16 +196,23 @@ final class RelocViewModel: ObservableObject {
         defaults.set(altitude, forKey: targetAltKey)
     }
 
+    private func activateSubscriptionOnce() {
+        guard isRunning, !subscriptionActivated else { return }
+        subscriptionActivated = true
+        keepAlive?.activateLocationSubscription(forceRestart: true)
+    }
+
     func start() {
         guard !isRunning else { return }
         refreshCredentials()
         guard let signer = RelocCredentialStore.shared.loadSigner() else {
-            lastError = "未找到有效的 MFi 凭据。请先在「定位凭据」中导入 certificate.p7b 与 identity.pk8。"
+            lastError = "未找到有效的 MFi 凭据。请点击右上角钥匙导入 certificate.p7b 与 identity.pk8。"
             statusText = "无法启动：缺少 MFi 凭据"
             return
         }
 
         lastError = nil
+        subscriptionActivated = false
         statusText = "正在建立虚拟外设…"
         appendLog("[credential] \(RelocCredentialStore.shared.statusText)")
         let target = currentTargetLocation()
@@ -139,15 +235,23 @@ final class RelocViewModel: ObservableObject {
                         self.lastError = error
                     }
                     if snapshot.isRunning {
-                        self.statusText = snapshot.authenticated
-                            ? "外设定位已生效 · \(snapshot.packetsAcknowledged) 个报文"
-                            : "虚拟外设已连接，等待鉴权…"
+                        if snapshot.authenticated {
+                            self.activateSubscriptionOnce()
+                            self.statusText = self.coreLocationByAccessory
+                                ? "虚拟定位已生效"
+                                : "虚拟外设已就绪，正在接管定位…"
+                        } else {
+                            self.statusText = "虚拟外设已连接，等待鉴权…"
+                        }
                     }
                 }
             },
             onAuthenticated: { [weak self] in
                 Task { @MainActor in
-                    self?.statusText = "外设定位已生效"
+                    guard let self else { return }
+                    // 等 MFi 鉴权通过后再激活 CoreLocation，避免过早唤醒内置 GPS 污染 locationd 缓存
+                    self.activateSubscriptionOnce()
+                    self.statusText = self.coreLocationByAccessory ? "虚拟定位已生效" : "鉴权通过，正在接管定位…"
                 }
             }
         )
@@ -167,7 +271,10 @@ final class RelocViewModel: ObservableObject {
                 self.measuredCoordinateText = String(format: "%.6f, %.6f",
                                                      location.coordinate.latitude,
                                                      location.coordinate.longitude)
-                if !producedByAccessory {
+                if producedByAccessory {
+                    self.statusText = "虚拟定位已生效"
+                    self.keepAlive?.endTransientBackgroundBridge()
+                } else {
                     self.realCoordinate = location.coordinate
                 }
                 self.recalculateDistance()
@@ -185,6 +292,15 @@ final class RelocViewModel: ObservableObject {
                 self.appendLog("[permission] \(Self.describe(status))")
             }
         }
+        keepAlive.onForegroundResume = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isRunning else { return }
+                // 从系统设置返回时自动刷新订阅并推送最新目标，无需手动再点刷新
+                self.keepAlive?.refreshAfterLocationToggle()
+                self.session?.notifyLocationUpdated()
+                self.appendLog("[resume] 回到前台，已自动刷新定位订阅")
+            }
+        }
         authorizationStatus = keepAlive.authorizationStatus
 
         self.session = newSession
@@ -197,7 +313,11 @@ final class RelocViewModel: ObservableObject {
             configuration: SessionConfiguration(mode: .send, intervalSeconds: 1.0, durationSeconds: 0),
             mfiSigner: signer
         )
-        keepAlive.activateLocationSubscription()
+
+        // 兜底：若 4 秒内尚未触发 onAuthenticated 回调，仍激活定位订阅避免卡住
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            self?.activateSubscriptionOnce()
+        }
     }
 
     func sessionNudge() {
@@ -205,8 +325,10 @@ final class RelocViewModel: ObservableObject {
         let now = Date().timeIntervalSince1970
         guard now - lastNudgeAt > 1.5 else { return }
         lastNudgeAt = now
+        keepAlive?.pulseLocationSubscription()
         session?.notifyLocationUpdated()
-        appendLog("已请求刷新定位")
+        showToast("已重新触发定位接管")
+        appendLog("已执行应用内订阅脉冲与定位刷新")
     }
 
     private func recalculateDistance() {
@@ -236,6 +358,7 @@ final class RelocViewModel: ObservableObject {
         keepAlive?.stop()
         session = nil
         keepAlive = nil
+        subscriptionActivated = false
         isRunning = false
         linkReady = false
         authenticated = false
@@ -285,6 +408,7 @@ final class RelocViewModel: ObservableObject {
 
     func select(_ place: RelocPlace) {
         setTarget(latitude: place.coordinate.latitude, longitude: place.coordinate.longitude, fromMap: true)
+        recenterTargetToken += 1
     }
 
     private static let logTimeFormatter: DateFormatter = {
@@ -306,10 +430,43 @@ final class RelocViewModel: ObservableObject {
         guard let data = entry.data(using: .utf8) else { return }
         if let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }
-            try? handle.seekToEnd()
+            _ = try? handle.seekToEnd()
             try? handle.write(contentsOf: data)
         } else {
             try? data.write(to: url, options: .atomic)
+        }
+    }
+}
+
+extension RelocViewModel: CLLocationManagerDelegate {
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
+        Task { @MainActor in
+            self.authorizationStatus = status
+            if self.pendingUserCenter && (status == .authorizedWhenInUse || status == .authorizedAlways) {
+                self.userLocator.requestLocation()
+                self.recenterUserToken += 1
+            }
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let loc = locations.last else { return }
+        Task { @MainActor in
+            if !self.isRunning {
+                self.realCoordinate = loc.coordinate
+                self.recalculateDistance()
+            }
+            if self.pendingUserCenter {
+                self.pendingUserCenter = false
+                self.recenterUserToken += 1
+            }
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        Task { @MainActor in
+            self.pendingUserCenter = false
         }
     }
 }

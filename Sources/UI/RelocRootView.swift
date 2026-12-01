@@ -7,40 +7,39 @@ struct RelocRootView: View {
     @StateObject private var model = RelocViewModel()
     @State private var showingManualInput = false
     @State private var showingSettings = false
+    @State private var showingAdvanced = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 14) {
-                    statusCard
-
-                    RelocMapPicker(coordinate: $model.targetWGS84) { coordinate in
-                        model.setTarget(
-                            latitude: coordinate.latitude,
-                            longitude: coordinate.longitude,
-                            fromMap: true
-                        )
-                    }
-                    .frame(height: 300)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
-                    )
-
+                VStack(spacing: 12) {
                     searchCard
 
-                    targetCard
+                    mapCard
 
-                    actionButtons
+                    alertBannerIfNeeded
 
-                    if !model.logs.isEmpty {
-                        logCard
-                    }
+                    actionCard
+
+                    advancedSection
                 }
-                .padding(16)
+                .padding(14)
             }
             .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+            .overlay(alignment: .top) {
+                if let toast = model.toastMessage {
+                    Text(toast)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.78))
+                        .clipShape(Capsule())
+                        .padding(.top, 10)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: model.toastMessage)
             .navigationTitle("虚拟定位")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -49,6 +48,7 @@ struct RelocRootView: View {
                         showingSettings = true
                     } label: {
                         Image(systemName: model.hasCredentials ? "key.fill" : "key.slash.fill")
+                            .foregroundColor(model.hasCredentials ? .accentColor : .orange)
                     }
                 }
             }
@@ -73,90 +73,391 @@ struct RelocRootView: View {
         }
     }
 
-    private var statusCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Circle()
-                    .fill(model.authenticated ? Color.green : (model.isRunning ? Color.orange : Color.secondary))
-                    .frame(width: 8, height: 8)
-                Text(model.statusText)
-                    .font(.system(size: 13, weight: .semibold))
+    // MARK: - Map
+
+    private var mapCard: some View {
+        ZStack {
+            RelocMapPicker(
+                coordinate: $model.targetWGS84,
+                recenterTargetToken: model.recenterTargetToken,
+                recenterUserToken: model.recenterUserToken,
+                userFallbackWGS84: model.realCoordinate
+            ) { coordinate in
+                model.setTarget(
+                    latitude: coordinate.latitude,
+                    longitude: coordinate.longitude,
+                    fromMap: true
+                )
+            }
+            .frame(height: 360)
+
+            // 左上角极简状态胶囊
+            VStack {
+                HStack {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(statusDotColor)
+                            .frame(width: 8, height: 8)
+                        Text(model.statusText)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.primary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial)
+                    .clipShape(Capsule())
+                    .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
+                    Spacer()
+                }
                 Spacer()
-                Text(model.isRunning ? "运行中" : "已停止")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(model.isRunning ? .orange : .secondary)
             }
+            .padding(10)
 
+            // 右下角：回到当前定位 / 回到目标位置
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer()
+                    VStack(spacing: 8) {
+                        Button {
+                            model.recenterOnTarget()
+                        } label: {
+                            Image(systemName: "mappin.and.ellipse")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .frame(width: 38, height: 38)
+                                .background(.ultraThinMaterial)
+                                .clipShape(Circle())
+                                .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+                        }
+                        .accessibilityLabel("回到目标位置")
+
+                        Button {
+                            model.recenterOnUser()
+                        } label: {
+                            Image(systemName: "location.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(.blue)
+                                .frame(width: 38, height: 38)
+                                .background(.ultraThinMaterial)
+                                .clipShape(Circle())
+                                .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+                        }
+                        .accessibilityLabel("回到当前位置")
+                    }
+                }
+            }
+            .padding(10)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
+        )
+    }
+
+    private var statusDotColor: Color {
+        if model.isRunning && model.coreLocationByAccessory { return .green }
+        if model.isRunning { return .orange }
+        return .secondary
+    }
+
+    // MARK: - Search
+
+    private var searchCard: some View {
+        VStack(spacing: 8) {
             HStack(spacing: 8) {
-                badge("链路", model.linkReady ? "已连接" : "未连接", color: model.linkReady ? .blue : .secondary)
-                badge("鉴权", model.authenticated ? "已通过" : "未通过", color: model.authenticated ? .green : .secondary)
-                badge("报文", "\(model.packetsAcknowledged)", color: .purple)
-                badge("实测", model.coreLocationByAccessory ? "外设" : "真实",
-                      color: model.coreLocationByAccessory ? .green : .orange)
-            }
-
-            if model.isRunning {
-                Text("实测坐标：\(model.measuredCoordinateText)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(.secondary)
-            }
-
-            if model.isRunning, let distance = model.distanceToTarget {
-                Text(String(format: "距真实位置：%.1f km%@",
-                            distance / 1000,
-                            distance > 15_000 ? "（超过 15 km，会被系统筛查回弹）" : ""))
-                    .font(.system(size: 10))
-                    .foregroundColor(distance > 15_000 ? .orange : .secondary)
-            }
-
-            // 报文已送达但系统尚未采纳外设定位：给出明确操作指引
-            if model.isRunning && model.authenticated && !model.coreLocationByAccessory {
-                if let distance = model.distanceToTarget, distance > 15_000 {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                        Text("目标距真实位置约 \(Int(distance / 1000)) km，超过系统 15 km 筛查阈值。iOS 会用附近 Wi-Fi/基站把定位拉回真实位置。请：① 开飞行模式，并在「设置 → 无线局域网」里彻底关闭 Wi-Fi；或在代理工具中 REJECT gs-loc.apple.com 与 gs-loc-cn.apple.com。② 再把定位服务总开关关闭 15~30 秒后重新打开。")
-                    }
-                    .font(.system(size: 11))
-                    .foregroundColor(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "exclamationmark.arrow.triangle.2.circlepath")
-                        Text("虚拟外设已鉴权，但系统仍在用真实定位。请到 设置 → 隐私与安全性 → 定位服务，关闭后等待 7~15 秒再打开，然后回到本页点一次刷新。")
-                    }
-                    .font(.system(size: 11))
-                    .foregroundColor(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            if model.isRunning && model.authorizationStatus == .authorizedWhenInUse {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "location.slash.fill")
-                    Text("定位权限当前是「使用 App 期间」，切到后台后系统会停掉外设定位。请到 设置 → 隐私与安全性 → 定位服务 → Gnoix，改为「始终」并打开「精确位置」。")
-                }
-                .font(.system(size: 11))
-                .foregroundColor(.orange)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let error = model.lastError {
-                Text(error)
-                    .font(.system(size: 11))
-                    .foregroundColor(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if !model.hasCredentials {
                 HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                    Text("未导入 MFi 凭据，无法启动。点击右上角钥匙进入凭据设置。")
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14))
+                        .foregroundColor(.secondary)
+                    TextField("搜索地点或地址，或在地图点击选点", text: $model.searchQuery)
+                        .font(.system(size: 14))
+                        .submitLabel(.search)
+                        .onSubmit { model.search() }
+                    if !model.searchQuery.isEmpty {
+                        Button {
+                            model.searchQuery = ""
+                            model.searchResults = []
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
+                    }
                 }
-                .font(.system(size: 11))
-                .foregroundColor(.orange)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color(UIColor.tertiarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                if model.isSearching {
+                    ProgressView()
+                        .frame(width: 34, height: 34)
+                }
+            }
+
+            if !model.searchResults.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(model.searchResults) { place in
+                            Button {
+                                model.select(place)
+                                model.searchResults = []
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(place.name)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .lineLimit(1)
+                                    Text(place.subtitle)
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(Color(UIColor.tertiarySystemGroupedBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
         }
-        .padding(14)
+        .padding(10)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    // MARK: - Contextual One-Tap Guidance
+
+    @ViewBuilder
+    private var alertBannerIfNeeded: some View {
+        if !model.hasCredentials {
+            guidanceCard(
+                icon: "key.slash.fill",
+                color: .orange,
+                title: "需要先导入 MFi 凭据",
+                message: "虚拟外设定位需要 certificate.p7b 与 identity.pk8，导入一次即可长期使用。"
+            ) {
+                Button("一键导入凭据") {
+                    showingSettings = true
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        } else if model.isRunning && model.authenticated && !model.coreLocationByAccessory {
+            if let distance = model.distanceToTarget, distance > 15_000 {
+                guidanceCard(
+                    icon: "exclamationmark.triangle.fill",
+                    color: .red,
+                    title: "目标距真实位置约 \(Int(distance / 1000)) km（远距离）",
+                    message: "超过 15 km 时 iOS 会用附近 Wi-Fi 拉回真实位置。建议在代理工具屏蔽 Apple 定位域名，或在系统定位服务里关闭再打开一次（切回 App 会自动生效）。"
+                ) {
+                    HStack(spacing: 8) {
+                        Button("应用内重试") {
+                            model.sessionNudge()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("复制屏蔽规则") {
+                            model.copyProxyRules()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("去定位服务") {
+                            model.openSystemLocationServices()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+            } else {
+                guidanceCard(
+                    icon: "arrow.triangle.2.circlepath",
+                    color: .orange,
+                    title: "正在等待系统切换为外设定位",
+                    message: "可先点「应用内重试」；若系统缓存仍未刷新，点「去定位服务」开关一次再切回即可自动生效。"
+                ) {
+                    HStack(spacing: 8) {
+                        Button("应用内重试") {
+                            model.sessionNudge()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button("去定位服务") {
+                            model.openSystemLocationServices()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        } else if model.isRunning && model.authorizationStatus == .authorizedWhenInUse {
+            guidanceCard(
+                icon: "location.slash.fill",
+                color: .orange,
+                title: "后台定位需开启「始终」权限",
+                message: "当前仅允许「使用 App 期间」，切到后台会被系统暂停定位。"
+            ) {
+                Button("去开启始终定位") {
+                    model.openAppLocationSettings()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        } else if let error = model.lastError {
+            guidanceCard(
+                icon: "exclamationmark.circle.fill",
+                color: .orange,
+                title: "提示",
+                message: error
+            ) {
+                EmptyView()
+            }
+        }
+    }
+
+    private func guidanceCard<Actions: View>(
+        icon: String,
+        color: Color,
+        title: String,
+        message: String,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .foregroundColor(color)
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            Text(message)
+                .font(.system(size: 11.5))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            actions()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    // MARK: - Primary Action
+
+    private var actionCard: some View {
+        VStack(spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("目标坐标")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.secondary)
+                    Text(model.coordinateText)
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                }
+                Spacer()
+                Button("手动输入") { showingManualInput = true }
+                    .font(.system(size: 12, weight: .medium))
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    if model.isRunning {
+                        model.stop()
+                    } else {
+                        model.start()
+                    }
+                } label: {
+                    Label(model.isRunning ? "停止并恢复真实定位" : "开始定位到这里",
+                          systemImage: model.isRunning ? "stop.fill" : "location.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 46)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(model.isRunning ? .red : .blue)
+                .disabled(!model.isRunning && !model.hasCredentials)
+
+                if model.isRunning {
+                    Button {
+                        model.sessionNudge()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .frame(width: 46, height: 46)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("重新触发定位接管")
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    // MARK: - Collapsible Advanced / Debug Info
+
+    private var advancedSection: some View {
+        DisclosureGroup(isExpanded: $showingAdvanced) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 6) {
+                    badge("链路", model.linkReady ? "已连接" : "未连接", color: model.linkReady ? .blue : .secondary)
+                    badge("鉴权", model.authenticated ? "已通过" : "未通过", color: model.authenticated ? .green : .secondary)
+                    badge("报文", "\(model.packetsAcknowledged)", color: .purple)
+                    badge("来源", model.coreLocationByAccessory ? "外设" : "真实",
+                          color: model.coreLocationByAccessory ? .green : .orange)
+                }
+
+                if model.isRunning {
+                    Text("实测坐标：\(model.measuredCoordinateText)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+
+                if let distance = model.distanceToTarget {
+                    Text(String(format: "距真实位置：%.1f km", distance / 1000))
+                        .font(.system(size: 11))
+                        .foregroundColor(distance > 15_000 ? .orange : .secondary)
+                }
+
+                HStack {
+                    Text("海拔")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    Slider(value: Binding(
+                        get: { model.altitude },
+                        set: { model.updateAltitude($0) }
+                    ), in: -100...8000, step: 1)
+                    Text("\(Int(model.altitude)) m")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+
+                if !model.logs.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("协议日志")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.secondary)
+                        ForEach(Array(model.logs.suffix(12).enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(line.hasPrefix("⚠️") ? .orange : .secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            Text("高级参数与调试信息")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.secondary)
+        }
+        .padding(12)
         .background(Color(UIColor.secondarySystemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
@@ -170,131 +471,6 @@ struct RelocRootView: View {
         .padding(.vertical, 4)
         .background(color.opacity(0.1))
         .clipShape(Capsule())
-    }
-
-    private var searchCard: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                TextField("搜索地点或地址", text: $model.searchQuery)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { model.search() }
-                Button {
-                    model.search()
-                } label: {
-                    if model.isSearching {
-                        ProgressView().scaleEffect(0.7)
-                    } else {
-                        Image(systemName: "magnifyingglass")
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(model.isSearching || model.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-
-            if !model.searchResults.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(model.searchResults) { place in
-                            Button {
-                                model.select(place)
-                                model.searchResults = []
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(place.name).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                                    Text(place.subtitle).font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(Color(UIColor.tertiarySystemGroupedBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(12)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    private var targetCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("目标坐标 (WGS-84)")
-                    .font(.system(size: 12, weight: .semibold))
-                Spacer()
-                Button("手动输入") { showingManualInput = true }
-                    .font(.system(size: 11, weight: .medium))
-            }
-
-            Text(model.coordinateText)
-                .font(.system(size: 13, design: .monospaced))
-                .foregroundColor(.primary)
-
-            HStack {
-                Text("海拔")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                Slider(value: Binding(
-                    get: { model.altitude },
-                    set: { model.updateAltitude($0) }
-                ), in: -100...8000, step: 1)
-                Text("\(Int(model.altitude)) m")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(.secondary)
-            }
-        }
-        .padding(12)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    private var actionButtons: some View {
-        HStack(spacing: 10) {
-            Button {
-                if model.isRunning {
-                    model.stop()
-                } else {
-                    model.start()
-                }
-            } label: {
-                Label(model.isRunning ? "停止并恢复" : "开始定位", systemImage: model.isRunning ? "stop.fill" : "location.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 46)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(model.isRunning ? .red : .blue)
-            .disabled(!model.isRunning && !model.hasCredentials)
-
-            if model.isRunning {
-                Button {
-                    model.sessionNudge()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .frame(width: 46, height: 46)
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-    }
-
-    private var logCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("协议日志")
-                .font(.system(size: 12, weight: .semibold))
-            ForEach(Array(model.logs.suffix(12).enumerated()), id: \.offset) { _, line in
-                Text(line)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(line.hasPrefix("⚠️") ? .orange : .secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .padding(12)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
 
@@ -330,6 +506,7 @@ private struct RelocManualCoordinateSheet: View {
                         if let la = Double(lat), let lo = Double(lon), (-90...90).contains(la), (-180...180).contains(lo) {
                             model.setTarget(latitude: la, longitude: lo, fromMap: false)
                             if let a = Double(alt) { model.updateAltitude(a) }
+                            model.recenterOnTarget()
                         }
                         onClose()
                     }
@@ -346,7 +523,8 @@ private struct RelocManualCoordinateSheet: View {
 
 struct RelocSettingsView: View {
     @State private var status = RelocCredentialStore.shared.statusText
-    @State private var importing: RelocCredentialStore.CredentialKind?
+    @State private var importingSingle: RelocCredentialStore.CredentialKind?
+    @State private var importingBatch = false
     @State private var alert: String?
 
     var body: some View {
@@ -357,12 +535,17 @@ struct RelocSettingsView: View {
                         .foregroundColor(RelocCredentialStore.shared.hasCredentials ? .green : .orange)
                     Text(status)
                 }
-                Button("导入 certificate.p7b") { importing = .certificate }
-                Button("导入 identity.pk8") { importing = .identity }
+                Button {
+                    importingBatch = true
+                } label: {
+                    Label("一键同时导入 (.p7b + .pk8)", systemImage: "doc.on.doc.fill")
+                }
+                Button("单独导入 certificate.p7b") { importingSingle = .certificate }
+                Button("单独导入 identity.pk8") { importingSingle = .identity }
             } header: {
                 Text("MFi-v3 凭据")
             } footer: {
-                Text("Reloc 通过 CoreAccessories 虚拟外设注入 NMEA，需要 Apple 签发的 MFi-v3 证书与私钥。插件本身不包含凭据。\n\n可放入 Documents/Reloc/MFi/ 或在此导入。")
+                Text("支持在文件选择器中同时选中 certificate.p7b 与 identity.pk8 一次性导入；也可放入 Documents/Reloc/MFi/。")
             }
 
             Section("当前路径") {
@@ -375,7 +558,7 @@ struct RelocSettingsView: View {
             }
 
             Section {
-                Text("1. 开始定位后，如果系统位置没有立即变化，进入系统设置 → 隐私与安全性 → 定位服务，关闭再打开一次。\n2. 远距离（>15 km）定位建议只屏蔽 gs-loc.apple.com 与 gs-loc-cn.apple.com，不要屏蔽 ls.apple.com。\n3. 本插件仅用于开发调试，请遵守当地法律法规与目标服务条款。")
+                Text("1. 开始定位后若系统位置未立即变化，可先点击界面上的「应用内重试」；仍未生效时点「去定位服务」开关一次再切回即可自动生效。\n2. 远距离（>15 km）定位建议只屏蔽 gs-loc.apple.com 与 gs-loc-cn.apple.com，不要屏蔽 ls.apple.com。\n3. 本插件仅用于开发调试，请遵守当地法律法规与目标服务条款。")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
             } header: {
@@ -385,15 +568,51 @@ struct RelocSettingsView: View {
         .navigationTitle("定位凭据")
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(
+            isPresented: $importingBatch,
+            allowedContentTypes: [.data, .item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                var importedCount = 0
+                for url in urls {
+                    let ext = url.pathExtension.lowercased()
+                    let name = url.lastPathComponent.lowercased()
+                    let kind: RelocCredentialStore.CredentialKind?
+                    if ext == "p7b" || name.contains("cert") {
+                        kind = .certificate
+                    } else if ext == "pk8" || name.contains("identity") || name.contains("key") {
+                        kind = .identity
+                    } else {
+                        kind = nil
+                    }
+                    if let kind {
+                        do {
+                            _ = try RelocCredentialStore.shared.importFile(from: url, kind: kind)
+                            importedCount += 1
+                        } catch {
+                            alert = error.localizedDescription
+                        }
+                    }
+                }
+                status = RelocCredentialStore.shared.statusText
+                if importedCount == 0 && alert == nil {
+                    alert = "未识别到 .p7b 或 .pk8 凭据文件，请重新选择。"
+                }
+            case .failure(let error):
+                alert = error.localizedDescription
+            }
+        }
+        .fileImporter(
             isPresented: Binding(
-                get: { importing != nil },
-                set: { if !$0 { importing = nil } }
+                get: { importingSingle != nil },
+                set: { if !$0 { importingSingle = nil } }
             ),
             allowedContentTypes: [.data, .item],
             allowsMultipleSelection: false
         ) { result in
-            guard let kind = importing else { return }
-            importing = nil
+            guard let kind = importingSingle else { return }
+            importingSingle = nil
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }

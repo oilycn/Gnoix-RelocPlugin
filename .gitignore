@@ -1,0 +1,26 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Xcode & Build Artifacts
+build/
+DerivedData/
+*.xcarchive
+*.ipa
+*.gnoixplugin
+*.framework
+*.dSYM
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.xcuserstate
+xcuserdata/
+
+# MFi Credentials (NEVER commit)
+Resources/MFi/*
+!Resources/MFi/.gitkeep
+*.p7b
+*.pk8
+*.p12
+*.pem

@@ -62,13 +62,19 @@ public final class RelocCredentialStore {
     }
 
     public func loadSigner() -> RLMFiSigner? {
-        guard let certURL = certificateURL,
-              let keyURL = identityURL,
-              let certData = try? Data(contentsOf: certURL),
-              let keyData = try? Data(contentsOf: keyURL) else {
-            return nil
+        try? loadSignerOrThrow()
+    }
+
+    public func loadSignerOrThrow() throws -> RLMFiSigner {
+        guard let certURL = certificateURL else {
+            throw NSError(domain: "RelocCredentialStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "缺少 certificate.p7b"])
         }
-        return try? RLMFiSigner(certificateData: certData, privateKeyData: keyData)
+        guard let keyURL = identityURL else {
+            throw NSError(domain: "RelocCredentialStore", code: 2, userInfo: [NSLocalizedDescriptionKey: "缺少 identity.pk8"])
+        }
+        let certData = try Data(contentsOf: certURL)
+        let keyData = try Data(contentsOf: keyURL)
+        return try RLMFiSigner(certificateData: certData, privateKeyData: keyData)
     }
 
     @discardableResult
@@ -76,12 +82,35 @@ public final class RelocCredentialStore {
         let dir = credentialDirectory
         try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         let destination = dir.appendingPathComponent(kind.rawValue)
-        if fileManager.fileExists(atPath: destination.path) {
-            try fileManager.removeItem(at: destination)
-        }
+
         let accessing = source.startAccessingSecurityScopedResource()
         defer { if accessing { source.stopAccessingSecurityScopedResource() } }
-        try fileManager.copyItem(at: source, to: destination)
-        return destination
+
+        // 使用 Data 读取 + 原子写入，兼容 iCloud Drive / 第三方文件提供者 URL，避免 copyItem 权限失败
+        var readData: Data?
+        var readError: Error?
+        let coordinator = NSFileCoordinator()
+        var coordinatorError: NSError?
+        coordinator.coordinate(readingItemAt: source, options: [], error: &coordinatorError) { coordinatedURL in
+            do {
+                readData = try Data(contentsOf: coordinatedURL)
+            } catch {
+                readError = error
+            }
+        }
+        if let data = readData, !data.isEmpty {
+            try data.write(to: destination, options: .atomic)
+            return destination
+        }
+        // 回退直接读取
+        if let directData = try? Data(contentsOf: source), !directData.isEmpty {
+            try directData.write(to: destination, options: .atomic)
+            return destination
+        }
+        throw readError ?? coordinatorError ?? NSError(
+            domain: "RelocCredentialStore",
+            code: 3,
+            userInfo: [NSLocalizedDescriptionKey: "无法读取所选文件：\(source.lastPathComponent)"]
+        )
     }
 }

@@ -522,38 +522,74 @@ private struct RelocManualCoordinateSheet: View {
 }
 
 struct RelocSettingsView: View {
+    private enum ImportMode {
+        case batch
+        case single(RelocCredentialStore.CredentialKind)
+    }
+
     @State private var status = RelocCredentialStore.shared.statusText
-    @State private var importingSingle: RelocCredentialStore.CredentialKind?
-    @State private var importingBatch = false
-    @State private var alert: String?
+    @State private var hasCredentials = RelocCredentialStore.shared.hasCredentials
+    @State private var certPath = RelocCredentialStore.shared.certificateURL?.path
+    @State private var keyPath = RelocCredentialStore.shared.identityURL?.path
+    @State private var validationMessage: String?
+    @State private var validationPassed = false
+    @State private var isImporterPresented = false
+    @State private var pendingImportMode: ImportMode = .batch
+    @State private var alertTitle = "提示"
+    @State private var alertMessage: String?
 
     var body: some View {
         Form {
             Section {
                 HStack {
-                    Image(systemName: RelocCredentialStore.shared.hasCredentials ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                        .foregroundColor(RelocCredentialStore.shared.hasCredentials ? .green : .orange)
-                    Text(status)
+                    Image(systemName: hasCredentials ? (validationPassed ? "checkmark.shield.fill" : "exclamationmark.shield.fill") : "exclamationmark.triangle.fill")
+                        .foregroundColor(hasCredentials ? (validationPassed ? .green : .orange) : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(status)
+                        if let validationMessage {
+                            Text(validationMessage)
+                                .font(.system(size: 11))
+                                .foregroundColor(validationPassed ? .green : .red)
+                        }
+                    }
                 }
                 Button {
-                    importingBatch = true
+                    pendingImportMode = .batch
+                    isImporterPresented = true
                 } label: {
                     Label("一键同时导入 (.p7b + .pk8)", systemImage: "doc.on.doc.fill")
                 }
-                Button("单独导入 certificate.p7b") { importingSingle = .certificate }
-                Button("单独导入 identity.pk8") { importingSingle = .identity }
+                Button("单独导入 certificate.p7b") {
+                    pendingImportMode = .single(.certificate)
+                    isImporterPresented = true
+                }
+                Button("单独导入 identity.pk8") {
+                    pendingImportMode = .single(.identity)
+                    isImporterPresented = true
+                }
             } header: {
                 Text("MFi-v3 凭据")
             } footer: {
-                Text("支持在文件选择器中同时选中 certificate.p7b 与 identity.pk8 一次性导入；也可放入 Documents/Reloc/MFi/。")
+                Text("支持在文件选择器中同时选中 certificate.p7b 与 identity.pk8 一次性导入，或分别导入；也可放入 Documents/Reloc/MFi/。")
             }
 
             Section("当前路径") {
-                if let cert = RelocCredentialStore.shared.certificateURL {
-                    Text(cert.path).font(.system(size: 10, design: .monospaced))
+                if let certPath {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("certificate.p7b").font(.system(size: 11, weight: .semibold))
+                        Text(certPath).font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary)
+                    }
                 }
-                if let key = RelocCredentialStore.shared.identityURL {
-                    Text(key.path).font(.system(size: 10, design: .monospaced))
+                if let keyPath {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("identity.pk8").font(.system(size: 11, weight: .semibold))
+                        Text(keyPath).font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary)
+                    }
+                }
+                if certPath == nil && keyPath == nil {
+                    Text("尚未导入任何凭据文件")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
                 }
             }
 
@@ -568,13 +604,62 @@ struct RelocSettingsView: View {
         .navigationTitle("定位凭据")
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(
-            isPresented: $importingBatch,
+            isPresented: $isImporterPresented,
             allowedContentTypes: [.data, .item],
             allowsMultipleSelection: true
         ) { result in
-            switch result {
-            case .success(let urls):
-                var importedCount = 0
+            handleImportResult(result)
+        }
+        .alert(alertTitle, isPresented: Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(alertMessage ?? "")
+        }
+        .onAppear { refreshState() }
+    }
+
+    private func refreshState() {
+        let store = RelocCredentialStore.shared
+        status = store.statusText
+        hasCredentials = store.hasCredentials
+        certPath = store.certificateURL?.path
+        keyPath = store.identityURL?.path
+        if store.hasCredentials {
+            do {
+                _ = try store.loadSignerOrThrow()
+                validationPassed = true
+                validationMessage = "证书与私钥格式及配对校验通过"
+            } catch {
+                validationPassed = false
+                validationMessage = "凭据校验失败：\(error.localizedDescription)"
+            }
+        } else {
+            validationPassed = false
+            validationMessage = nil
+        }
+    }
+
+    private func handleImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard !urls.isEmpty else { return }
+            var importedNames: [String] = []
+            var firstError: String?
+
+            switch pendingImportMode {
+            case .single(let kind):
+                if let url = urls.first {
+                    do {
+                        _ = try RelocCredentialStore.shared.importFile(from: url, kind: kind)
+                        importedNames.append(kind.rawValue)
+                    } catch {
+                        firstError = error.localizedDescription
+                    }
+                }
+            case .batch:
                 for url in urls {
                     let ext = url.pathExtension.lowercased()
                     let name = url.lastPathComponent.lowercased()
@@ -589,51 +674,29 @@ struct RelocSettingsView: View {
                     if let kind {
                         do {
                             _ = try RelocCredentialStore.shared.importFile(from: url, kind: kind)
-                            importedCount += 1
+                            importedNames.append(kind.rawValue)
                         } catch {
-                            alert = error.localizedDescription
+                            firstError = firstError ?? error.localizedDescription
                         }
                     }
                 }
-                status = RelocCredentialStore.shared.statusText
-                if importedCount == 0 && alert == nil {
-                    alert = "未识别到 .p7b 或 .pk8 凭据文件，请重新选择。"
+                if importedNames.isEmpty && firstError == nil {
+                    firstError = "未识别到 .p7b 或 .pk8 文件（请确保文件名含 .p7b / .pk8，或使用下方「单独导入」）。"
                 }
-            case .failure(let error):
-                alert = error.localizedDescription
             }
-        }
-        .fileImporter(
-            isPresented: Binding(
-                get: { importingSingle != nil },
-                set: { if !$0 { importingSingle = nil } }
-            ),
-            allowedContentTypes: [.data, .item],
-            allowsMultipleSelection: false
-        ) { result in
-            guard let kind = importingSingle else { return }
-            importingSingle = nil
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first else { return }
-                do {
-                    _ = try RelocCredentialStore.shared.importFile(from: url, kind: kind)
-                    status = RelocCredentialStore.shared.statusText
-                } catch {
-                    alert = error.localizedDescription
-                }
-            case .failure(let error):
-                alert = error.localizedDescription
+
+            refreshState()
+            if let firstError {
+                alertTitle = "导入失败"
+                alertMessage = firstError
+            } else if !importedNames.isEmpty {
+                alertTitle = "导入成功"
+                alertMessage = "已导入：\(importedNames.joined(separator: "、"))"
             }
+
+        case .failure(let error):
+            alertTitle = "导入失败"
+            alertMessage = error.localizedDescription
         }
-        .alert("操作失败", isPresented: Binding(
-            get: { alert != nil },
-            set: { if !$0 { alert = nil } }
-        )) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text(alert ?? "")
-        }
-        .onAppear { status = RelocCredentialStore.shared.statusText }
     }
 }

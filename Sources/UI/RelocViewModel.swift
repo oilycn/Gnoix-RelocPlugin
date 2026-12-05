@@ -351,6 +351,8 @@ final class RelocViewModel: NSObject, ObservableObject {
     private var lockWatchdogTask: Task<Void, Never>?
     private var recoveryReconnectTask: Task<Void, Never>?
     private var locationStopDebounceTask: Task<Void, Never>?
+    private var restoreRealLocationTask: Task<Void, Never>?
+    private var isRestoringRealLocation = false
     private var relayAdvanceTask: Task<Void, Never>?
     private var relayHops: [TargetLocation] = []
     private var relayHopIndex = 0
@@ -1222,6 +1224,10 @@ final class RelocViewModel: NSObject, ObservableObject {
         lockWatchdogTask?.cancel()
         recoveryReconnectTask?.cancel()
         locationStopDebounceTask?.cancel()
+        restoreRealLocationTask?.cancel()
+        restoreRealLocationTask = nil
+        isRestoringRealLocation = false
+        userLocator.stopUpdatingLocation()
         cancelRelay()
         RelocFarRefreshNotifier.cancel()
         RelocFarRefreshNotifier.requestAuthorization()
@@ -1760,9 +1766,47 @@ final class RelocViewModel: NSObject, ObservableObject {
         measuredCoordinateText = "--"
         takeoverPhase = .idle
         recalculateDistance()
-        statusText = "已停止"
-        appendLog("[stop] 已停止并恢复真实定位")
+        statusText = "正在恢复真实定位…"
+        appendLog("[stop] 已停止虚拟外设，正在主动拉取真实定位刷新系统缓存")
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        startRealLocationRestoration()
+    }
+
+    /// 对齐原版 Reloc：停止外设后等待 0.65s 让空帧 NMEA 与 iAP2 RST 刷完，
+    /// 再主动用 CLLocationManager 拉取真实定位，强制 locationd 清掉残留的外设缓存。
+    private func startRealLocationRestoration() {
+        restoreRealLocationTask?.cancel()
+        isRestoringRealLocation = true
+        restoreRealLocationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            guard !Task.isCancelled, let self, !self.isRunning, self.isRestoringRealLocation else { return }
+
+            let auth = self.userLocator.authorizationStatus
+            guard auth == .authorizedAlways || auth == .authorizedWhenInUse else {
+                self.isRestoringRealLocation = false
+                self.statusText = "已停止"
+                return
+            }
+
+            self.userLocator.desiredAccuracy = kCLLocationAccuracyBest
+            self.userLocator.startUpdatingLocation()
+            self.userLocator.requestLocation()
+
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled, !self.isRunning, self.isRestoringRealLocation else { return }
+            self.userLocator.stopUpdatingLocation()
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, !self.isRunning, self.isRestoringRealLocation else { return }
+            self.userLocator.startUpdatingLocation()
+            self.userLocator.requestLocation()
+
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            guard !Task.isCancelled, !self.isRunning, self.isRestoringRealLocation else { return }
+            self.userLocator.stopUpdatingLocation()
+            self.isRestoringRealLocation = false
+            self.statusText = "已停止（若仍滞留，请关防回弹规则或开关一次定位服务）"
+            self.showToast("若位置未立即恢复，可暂时关闭防回弹规则或开关定位服务")
+        }
     }
 
     // MARK: Search (Supports Place Search + Direct Coordinate Paste!)
@@ -1943,12 +1987,24 @@ extension RelocViewModel: CLLocationManagerDelegate {
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
+        let byAccessory = loc.sourceInformation?.isProducedByAccessory ?? false
         Task { @MainActor in
             if !self.isRunning {
-                self.realCoordinate = loc.coordinate
-                self.persistRealCoordinate(loc.coordinate)
-                self.hasFreshRealFix = true
-                self.recalculateDistance()
+                if !byAccessory {
+                    self.realCoordinate = loc.coordinate
+                    self.persistRealCoordinate(loc.coordinate)
+                    self.hasFreshRealFix = true
+                    self.recalculateDistance()
+                    if self.isRestoringRealLocation {
+                        self.isRestoringRealLocation = false
+                        self.restoreRealLocationTask?.cancel()
+                        self.restoreRealLocationTask = nil
+                        self.userLocator.stopUpdatingLocation()
+                        self.statusText = "已恢复真实定位"
+                        self.showToast("已恢复真实定位")
+                        self.appendLog("[stop] 已成功获取本机真实定位，缓存已清空")
+                    }
+                }
             }
             if self.pendingUserCenter {
                 self.pendingUserCenter = false

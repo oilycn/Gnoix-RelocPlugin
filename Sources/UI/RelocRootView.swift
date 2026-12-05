@@ -1,702 +1,1112 @@
 import CoreLocation
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import GnoixPluginKit
 
 struct RelocRootView: View {
-    @StateObject private var model = RelocViewModel()
-    @State private var showingManualInput = false
+    @ObservedObject private var model = RelocViewModel.shared
+    @State private var showingLibrary = false
     @State private var showingSettings = false
-    @State private var showingAdvanced = false
+    @State private var showingRouteOptions = false
+    @State private var showingFarDistance = false
+    @State private var showingSearchResults = false
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 12) {
-                    searchCard
-
-                    mapCard
-
-                    alertBannerIfNeeded
-
-                    actionCard
-
-                    advancedSection
+        ZStack {
+            // 1. 全屏沉浸式地图底图
+            RelocMapPicker(
+                coordinate: $model.targetWGS84,
+                mapStyle: model.mapStyle,
+                isRunning: model.isRunning,
+                isAccessoryLocked: model.coreLocationByAccessory,
+                routePoints: model.controlMode == .route ? model.routePoints : [],
+                routeWaypoints: model.controlMode == .route ? model.routeWaypoints : [],
+                isFreehandDrawing: model.controlMode == .route && model.isFreehandDrawingActive && !model.isRunning,
+                recenterTargetToken: model.recenterTargetToken,
+                recenterUserToken: model.recenterUserToken,
+                fitRouteToken: model.fitRouteToken,
+                userFallbackWGS84: model.realCoordinate,
+                onPick: { coord in
+                    searchFocused = false
+                    showingSearchResults = false
+                    model.handleMapTap(coord)
+                },
+                onFreehandStroke: { coords in
+                    model.applyFreehandStroke(coords)
                 }
-                .padding(14)
-            }
-            .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
-            .overlay(alignment: .top) {
-                if let toast = model.toastMessage {
-                    Text(toast)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.78))
-                        .clipShape(Capsule())
-                        .padding(.top, 10)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+            )
+            .ignoresSafeArea()
+
+            // 2. 前景悬浮层
+            VStack(spacing: 0) {
+                topFloatingHeader
+                    .padding(.horizontal, 12)
+                    .padding(.top, 6)
+
+                if showingSearchResults && !model.searchResults.isEmpty {
+                    searchResultsDropdown
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
                 }
-            }
-            .animation(.easeInOut(duration: 0.2), value: model.toastMessage)
-            .navigationTitle("虚拟定位")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        showingSettings = true
-                    } label: {
-                        Image(systemName: model.hasCredentials ? "key.fill" : "key.slash.fill")
-                            .foregroundColor(model.hasCredentials ? .accentColor : .orange)
-                    }
-                }
-            }
-            .sheet(isPresented: $showingSettings, onDismiss: {
-                model.refreshCredentials()
-            }) {
-                NavigationStack {
-                    RelocSettingsView()
-                        .toolbar {
-                            ToolbarItem(placement: .navigationBarLeading) {
-                                Button("关闭") { showingSettings = false }
-                            }
+
+                Spacer(minLength: 8)
+
+                // 中下部：左侧摇杆 + 右侧地图快捷按钮
+                HStack(alignment: .bottom) {
+                    if model.isJoystickActive {
+                        RelocJoystickPad(
+                            headingDegrees: model.joystickProgress?.headingDegrees ?? 0,
+                            isMoving: model.joystickProgress?.isMoving ?? false,
+                            isCruiseLocked: model.joystickCruiseLocked,
+                            isWaitingForLock: model.joystickProgress?.isWaitingForStartLock ?? true
+                        ) { magnitude, heading in
+                            model.updateJoystickInput(magnitude: magnitude, headingDegrees: heading)
                         }
+                        .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    }
+
+                    Spacer()
+
+                    mapToolButtons
                 }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+
+                // 3. 底部悬浮毛玻璃控制卡
+                bottomControlDeck
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
             }
-            .sheet(isPresented: $showingManualInput) {
-                RelocManualCoordinateSheet(model: model) {
-                    showingManualInput = false
-                }
-            }
-            .onAppear { model.refreshCredentials() }
+            .overlay(alignment: .top) { toastOverlay }
+        }
+        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: model.isRunning)
+        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: model.controlMode)
+        .animation(.easeInOut(duration: 0.2), value: model.takeoverPhase)
+        .sheet(isPresented: $showingLibrary) {
+            RelocLibrarySheet(model: model)
+        }
+        .sheet(isPresented: $showingSettings, onDismiss: {
+            model.refreshCredentials()
+            model.refreshAntiSnapbackStatus()
+        }) {
+            RelocUnifiedSettingsSheet(model: model)
+        }
+        .sheet(isPresented: $showingRouteOptions) {
+            RelocRouteOptionsSheet(model: model)
+        }
+        .sheet(isPresented: $showingFarDistance) {
+            RelocFarDistanceSheet(model: model)
+        }
+        .onAppear {
+            model.refreshCredentials()
+            model.refreshAntiSnapbackStatus()
         }
     }
 
-    // MARK: - Map
+    // MARK: - Top Floating Header
 
-    private var mapCard: some View {
-        ZStack {
-            RelocMapPicker(
-                coordinate: $model.targetWGS84,
-                recenterTargetToken: model.recenterTargetToken,
-                recenterUserToken: model.recenterUserToken,
-                userFallbackWGS84: model.realCoordinate
-            ) { coordinate in
-                model.setTarget(
-                    latitude: coordinate.latitude,
-                    longitude: coordinate.longitude,
-                    fromMap: true
-                )
+    private var topFloatingHeader: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                // 毛玻璃搜索胶囊（支持地点搜索 & 直接粘贴经纬度）
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(.secondary)
+
+                    TextField("搜索地点或粘贴坐标", text: $model.searchQuery)
+                        .font(.system(size: 14))
+                        .focused($searchFocused)
+                        .submitLabel(.search)
+                        .onSubmit { performSearch() }
+                        .onChange(of: model.searchQuery) { _ in
+                            if showingSearchResults { showingSearchResults = false }
+                        }
+
+                    if model.isSearching {
+                        ProgressView()
+                            .scaleEffect(0.75)
+                    } else if !model.searchQuery.isEmpty {
+                        Button {
+                            model.searchQuery = ""
+                            model.searchResults = []
+                            showingSearchResults = false
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 42)
+                .background(.ultraThinMaterial)
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
+                .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+
+                // 收藏与路线库按钮
+                Button {
+                    searchFocused = false
+                    showingLibrary = true
+                } label: {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.orange)
+                        .frame(width: 42, height: 42)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
+                        .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+                }
+                .accessibilityLabel("地点与路线库")
+
+                // 统一设置按钮（缺凭据时显示橙色角标）
+                Button {
+                    searchFocused = false
+                    showingSettings = true
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.primary)
+                            .frame(width: 42, height: 42)
+                            .background(.ultraThinMaterial)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
+                            .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+
+                        if !model.hasCredentials {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 10, height: 10)
+                                .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                                .offset(x: -1, y: 1)
+                        }
+                    }
+                }
+                .accessibilityLabel("定位设置")
             }
-            .frame(height: 360)
 
-            // 左上角极简状态胶囊
-            VStack {
-                HStack {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(statusDotColor)
-                            .frame(width: 8, height: 8)
-                        Text(model.statusText)
-                            .font(.system(size: 12, weight: .semibold))
+            // 状态胶囊行
+            HStack(spacing: 8) {
+                statusPill
+
+                if model.antiSnapbackStatus == .blocked {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.green)
+                        Text("防回弹已生效")
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundColor(.primary)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
                     .background(.ultraThinMaterial)
                     .clipShape(Capsule())
-                    .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
-                    Spacer()
+                    .overlay(Capsule().stroke(Color.green.opacity(0.25), lineWidth: 0.6))
+                    .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
                 }
+
                 Spacer()
             }
-            .padding(10)
-
-            // 右下角：回到当前定位 / 回到目标位置
-            VStack {
-                Spacer()
-                HStack {
-                    Spacer()
-                    VStack(spacing: 8) {
-                        Button {
-                            model.recenterOnTarget()
-                        } label: {
-                            Image(systemName: "mappin.and.ellipse")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundColor(.primary)
-                                .frame(width: 38, height: 38)
-                                .background(.ultraThinMaterial)
-                                .clipShape(Circle())
-                                .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
-                        }
-                        .accessibilityLabel("回到目标位置")
-
-                        Button {
-                            model.recenterOnUser()
-                        } label: {
-                            Image(systemName: "location.fill")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundColor(.blue)
-                                .frame(width: 38, height: 38)
-                                .background(.ultraThinMaterial)
-                                .clipShape(Circle())
-                                .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
-                        }
-                        .accessibilityLabel("回到当前位置")
-                    }
-                }
-            }
-            .padding(10)
         }
+    }
+
+    private var statusPill: some View {
+        Button {
+            if model.isRunning {
+                showingSettings = true
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if model.takeoverPhase.isTakingOver {
+                    ProgressView()
+                        .scaleEffect(0.65)
+                        .frame(width: 12, height: 12)
+                } else {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 8, height: 8)
+                }
+
+                Text(statusPillText)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial)
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(statusDotColor.opacity(0.28), lineWidth: 0.7))
+            .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var statusPillText: String {
+        if model.controlMode == .route && model.isFreehandDrawingActive && !model.isRunning {
+            return "手绘模式：直接拖动绘制轨迹"
+        }
+        if model.isPlanningRoute {
+            return "正在规划贴路轨迹…"
+        }
+        if model.isRunning {
+            return model.statusText
+        }
+        return model.targetPlaceName.isEmpty ? "点击地图选点" : model.targetPlaceName
+    }
+
+    private var statusDotColor: Color {
+        if model.controlMode == .route && model.isFreehandDrawingActive && !model.isRunning { return .blue }
+        if model.isRunning && model.coreLocationByAccessory { return .green }
+        if model.isRunning { return .orange }
+        return .blue
+    }
+
+    // MARK: - Search Results Dropdown
+
+    private var searchResultsDropdown: some View {
+        VStack(spacing: 0) {
+            ForEach(model.searchResults.prefix(6)) { place in
+                Button {
+                    model.select(place)
+                    showingSearchResults = false
+                    searchFocused = false
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "mappin.circle.fill")
+                            .font(.system(size: 18))
+                            .foregroundColor(.blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(place.name)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            if !place.subtitle.isEmpty {
+                                Text(place.subtitle)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.left")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Divider().padding(.leading, 40)
+            }
+        }
+        .background(.regularMaterial)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
         )
+        .shadow(color: .black.opacity(0.14), radius: 12, y: 5)
     }
 
-    private var statusDotColor: Color {
-        if model.isRunning && model.coreLocationByAccessory { return .green }
-        if model.isRunning { return .orange }
-        return .secondary
+    private func performSearch() {
+        searchFocused = false
+        showingSearchResults = true
+        model.search()
     }
 
-    // MARK: - Search
+    // MARK: - Right-Side Floating Map Buttons
 
-    private var searchCard: some View {
+    private var mapToolButtons: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 14))
-                        .foregroundColor(.secondary)
-                    TextField("搜索地点或地址，或在地图点击选点", text: $model.searchQuery)
-                        .font(.system(size: 14))
-                        .submitLabel(.search)
-                        .onSubmit { model.search() }
-                    if !model.searchQuery.isEmpty {
-                        Button {
-                            model.searchQuery = ""
-                            model.searchResults = []
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Color(UIColor.tertiarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                if model.isSearching {
-                    ProgressView()
-                        .frame(width: 34, height: 34)
-                }
-            }
-
-            if !model.searchResults.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(model.searchResults) { place in
-                            Button {
-                                model.select(place)
-                                model.searchResults = []
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(place.name)
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .lineLimit(1)
-                                    Text(place.subtitle)
-                                        .font(.system(size: 10))
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(Color(UIColor.tertiarySystemGroupedBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(10)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    // MARK: - Contextual One-Tap Guidance
-
-    @ViewBuilder
-    private var alertBannerIfNeeded: some View {
-        if !model.hasCredentials {
-            guidanceCard(
-                icon: "key.slash.fill",
-                color: .orange,
-                title: "需要先导入 MFi 凭据",
-                message: "虚拟外设定位需要 certificate.p7b 与 identity.pk8，导入一次即可长期使用。"
+            floatingMapButton(
+                systemImage: model.mapStyle.systemImage,
+                color: .primary,
+                label: "切换地图样式"
             ) {
-                Button("一键导入凭据") {
-                    showingSettings = true
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                model.cycleMapStyle()
             }
-        } else if model.isRunning && model.authenticated && !model.coreLocationByAccessory {
-            if let distance = model.distanceToTarget, distance > 15_000 {
-                guidanceCard(
-                    icon: "exclamationmark.triangle.fill",
-                    color: .red,
-                    title: "目标距真实位置约 \(Int(distance / 1000)) km（远距离）",
-                    message: "超过 15 km 时 iOS 会用附近 Wi-Fi 拉回真实位置。建议在代理工具屏蔽 Apple 定位域名，或在系统定位服务里关闭再打开一次（切回 App 会自动生效）。"
-                ) {
-                    HStack(spacing: 8) {
-                        Button("应用内重试") {
-                            model.sessionNudge()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
 
-                        Button("复制屏蔽规则") {
-                            model.copyProxyRules()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button("去定位服务") {
-                            model.openSystemLocationServices()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    }
-                }
-            } else {
-                guidanceCard(
-                    icon: "arrow.triangle.2.circlepath",
-                    color: .orange,
-                    title: "正在等待系统切换为外设定位",
-                    message: "可先点「应用内重试」；若系统缓存仍未刷新，点「去定位服务」开关一次再切回即可自动生效。"
-                ) {
-                    HStack(spacing: 8) {
-                        Button("应用内重试") {
-                            model.sessionNudge()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-
-                        Button("去定位服务") {
-                            model.openSystemLocationServices()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-            }
-        } else if model.isRunning && model.authorizationStatus == .authorizedWhenInUse {
-            guidanceCard(
-                icon: "location.slash.fill",
-                color: .orange,
-                title: "后台定位需开启「始终」权限",
-                message: "当前仅允许「使用 App 期间」，切到后台会被系统暂停定位。"
+            floatingMapButton(
+                systemImage: model.isCurrentTargetFavorited ? "star.fill" : "star",
+                color: model.isCurrentTargetFavorited ? .orange : .primary,
+                label: model.isCurrentTargetFavorited ? "取消收藏" : "收藏当前地点"
             ) {
-                Button("去开启始终定位") {
-                    model.openAppLocationSettings()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                model.toggleFavoriteCurrentTarget()
             }
-        } else if let error = model.lastError {
-            guidanceCard(
-                icon: "exclamationmark.circle.fill",
-                color: .orange,
-                title: "提示",
-                message: error
+
+            floatingMapButton(
+                systemImage: "mappin.and.ellipse",
+                color: .primary,
+                label: "回到目标位置"
             ) {
-                EmptyView()
+                model.recenterOnTarget()
+            }
+
+            floatingMapButton(
+                systemImage: "location.fill",
+                color: .blue,
+                label: "回到当前位置"
+            ) {
+                model.recenterOnUser()
             }
         }
     }
 
-    private func guidanceCard<Actions: View>(
-        icon: String,
+    private func floatingMapButton(
+        systemImage: String,
         color: Color,
-        title: String,
-        message: String,
-        @ViewBuilder actions: () -> Actions
+        label: String,
+        action: @escaping () -> Void
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .foregroundColor(color)
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-            }
-            Text(message)
-                .font(.system(size: 11.5))
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            actions()
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(color)
+                .frame(width: 40, height: 40)
+                .background(.ultraThinMaterial)
+                .clipShape(Circle())
+                .overlay(Circle().stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
+                .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .accessibilityLabel(label)
     }
 
-    // MARK: - Primary Action
+    // MARK: - Bottom Floating Control Deck
 
-    private var actionCard: some View {
+    private var bottomControlDeck: some View {
         VStack(spacing: 10) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("目标坐标")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.secondary)
-                    Text(model.coordinateText)
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+            // 仅在真正需要用户介入时显示的紧凑提示条
+            if let prompt = inlinePrompt {
+                HStack(spacing: 8) {
+                    Image(systemName: prompt.icon)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(prompt.color)
+                    Text(prompt.text)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.primary)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    if let actionTitle = prompt.actionTitle, let action = prompt.action {
+                        Button(actionTitle, action: action)
+                            .font(.system(size: 12, weight: .semibold))
+                            .buttonStyle(.borderedProminent)
+                            .tint(prompt.color)
+                            .controlSize(.small)
+                    }
                 }
-                Spacer()
-                Button("手动输入") { showingManualInput = true }
-                    .font(.system(size: 12, weight: .medium))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(prompt.color.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            HStack(spacing: 10) {
-                Button {
-                    if model.isRunning {
-                        model.stop()
-                    } else {
-                        model.start()
-                    }
-                } label: {
-                    Label(model.isRunning ? "停止并恢复真实定位" : "开始定位到这里",
-                          systemImage: model.isRunning ? "stop.fill" : "location.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 46)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(model.isRunning ? .red : .blue)
-                .disabled(!model.isRunning && !model.hasCredentials)
+            // 模式切换栏（未运行时可自由切换 定点 / 轨迹 / 摇杆）
+            if !model.isRunning {
+                modePillBar
+            }
 
-                if model.isRunning {
+            // 模式专属内容区
+            switch model.controlMode {
+            case .fixed:
+                fixedInfoStrip
+            case .route:
+                if model.isRouteActive {
+                    routeLiveTelemetryStrip
+                } else {
+                    routeSetupStrip
+                }
+            case .joystick:
+                joystickControlStrip
+            }
+
+            // 主操作按钮行
+            primaryActionRow
+        }
+        .padding(14)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(Color.primary.opacity(0.10), lineWidth: 0.7)
+        )
+        .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
+    }
+
+    // MARK: Mode Pill Bar
+
+    private var modePillBar: some View {
+        HStack(spacing: 6) {
+            ForEach(LocationControlMode.allCases) { mode in
+                let selected = model.controlMode == mode
+                Button {
+                    model.setControlMode(mode)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: mode.systemImage)
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(mode.title)
+                            .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    }
+                    .foregroundColor(selected ? .white : .primary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 34)
+                    .background(
+                        Group {
+                            if selected {
+                                LinearGradient(
+                                    colors: [Color.blue, Color.indigo],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            } else {
+                                Color.primary.opacity(0.06)
+                            }
+                        }
+                    )
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: Fixed Mode Strip
+
+    private var fixedInfoStrip: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.targetPlaceName.isEmpty ? "已选坐标" : model.targetPlaceName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1)
+                Text(model.coordinateText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+
+            Spacer(minLength: 6)
+
+            if let dist = model.distanceToTarget {
+                HStack(spacing: 4) {
+                    if dist > 15_000 && dist <= 80_000 && model.smartRelayEnabled && model.antiSnapbackStatus != .blocked {
+                        Image(systemName: "bolt.horizontal.fill")
+                            .font(.system(size: 10))
+                            .foregroundColor(.blue)
+                    }
+                    Text(distanceText(dist))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(distanceBadgeColor(dist))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(distanceBadgeColor(dist).opacity(0.12))
+                .clipShape(Capsule())
+            }
+        }
+    }
+
+    private func distanceBadgeColor(_ dist: CLLocationDistance) -> Color {
+        if dist <= 15_000 || model.antiSnapbackStatus == .blocked { return .secondary }
+        if dist <= 80_000 && model.smartRelayEnabled { return .blue }
+        return .orange
+    }
+
+    // MARK: Route Setup Strip (Idle)
+
+    private var routeSetupStrip: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                // 贴路 / 手绘 切换
+                HStack(spacing: 4) {
+                    routeCreationChip(.road)
+                    routeCreationChip(.freehand)
+                }
+
+                Spacer(minLength: 4)
+
+                // 距离显示
+                if model.canStartRoute {
+                    Text(RouteGeometry.formatDistance(model.routeTotalDistanceMeters))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.blue)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.blue.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+
+                // 快捷操作按钮
+                if !model.routeWaypoints.isEmpty || !model.routePoints.isEmpty {
                     Button {
-                        model.sessionNudge()
+                        model.undoRouteWaypoint()
                     } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .frame(width: 46, height: 46)
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 28, height: 28)
+                            .background(Color.primary.opacity(0.07))
+                            .clipShape(Circle())
                     }
-                    .buttonStyle(.bordered)
-                    .accessibilityLabel("重新触发定位接管")
+                    .buttonStyle(.plain)
+
+                    if model.canStartRoute {
+                        Button {
+                            model.reverseRoute()
+                        } label: {
+                            Image(systemName: "arrow.left.arrow.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .frame(width: 28, height: 28)
+                                .background(Color.primary.opacity(0.07))
+                                .clipShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        model.clearRoute()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.red)
+                            .frame(width: 28, height: 28)
+                            .background(Color.red.opacity(0.10))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-        }
-        .padding(12)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
 
-    // MARK: - Collapsible Advanced / Debug Info
-
-    private var advancedSection: some View {
-        DisclosureGroup(isExpanded: $showingAdvanced) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 6) {
-                    badge("链路", model.linkReady ? "已连接" : "未连接", color: model.linkReady ? .blue : .secondary)
-                    badge("鉴权", model.authenticated ? "已通过" : "未通过", color: model.authenticated ? .green : .secondary)
-                    badge("报文", "\(model.packetsAcknowledged)", color: .purple)
-                    badge("来源", model.coreLocationByAccessory ? "外设" : "真实",
-                          color: model.coreLocationByAccessory ? .green : .orange)
-                }
-
-                if model.isRunning {
-                    Text("实测坐标：\(model.measuredCoordinateText)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(.secondary)
-                }
-
-                if let distance = model.distanceToTarget {
-                    Text(String(format: "距真实位置：%.1f km", distance / 1000))
-                        .font(.system(size: 11))
-                        .foregroundColor(distance > 15_000 ? .orange : .secondary)
-                }
-
-                HStack {
-                    Text("海拔")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                    Slider(value: Binding(
-                        get: { model.altitude },
-                        set: { model.updateAltitude($0) }
-                    ), in: -100...8000, step: 1)
-                    Text("\(Int(model.altitude)) m")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(.secondary)
-                }
-
-                if !model.logs.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("协议日志")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.secondary)
-                        ForEach(Array(model.logs.suffix(12).enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundColor(line.hasPrefix("⚠️") ? .orange : .secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+            // 底部一行：运动预设 + 循环模式 + 参数按钮
+            HStack(spacing: 6) {
+                Menu {
+                    ForEach(RouteTransportPreset.allCases) { preset in
+                        Button {
+                            model.routePreset = preset
+                        } label: {
+                            Label(preset.title, systemImage: preset.systemImage)
                         }
                     }
-                }
-            }
-            .padding(.top, 8)
-        } label: {
-            Text("高级参数与调试信息")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(.secondary)
-        }
-        .padding(12)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    private func badge(_ title: String, _ value: String, color: Color) -> some View {
-        HStack(spacing: 4) {
-            Text(title).font(.system(size: 9.5, weight: .medium)).foregroundColor(.secondary)
-            Text(value).font(.system(size: 10, weight: .bold)).foregroundColor(color)
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 4)
-        .background(color.opacity(0.1))
-        .clipShape(Capsule())
-    }
-}
-
-private struct RelocManualCoordinateSheet: View {
-    @ObservedObject var model: RelocViewModel
-    let onClose: () -> Void
-    @State private var lat = ""
-    @State private var lon = ""
-    @State private var alt = ""
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("WGS-84 坐标") {
-                    TextField("纬度", text: $lat).keyboardType(.numbersAndPunctuation)
-                    TextField("经度", text: $lon).keyboardType(.numbersAndPunctuation)
-                    TextField("海拔 (米)", text: $alt).keyboardType(.numbersAndPunctuation)
-                }
-                Section {
-                    Text("地图选点会自动按中国大陆 GCJ-02 纠偏；手动输入请直接填 WGS-84。")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                }
-            }
-            .navigationTitle("手动坐标")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("取消", action: onClose)
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("应用") {
-                        if let la = Double(lat), let lo = Double(lon), (-90...90).contains(la), (-180...180).contains(lo) {
-                            model.setTarget(latitude: la, longitude: lo, fromMap: false)
-                            if let a = Double(alt) { model.updateAltitude(a) }
-                            model.recenterOnTarget()
-                        }
-                        onClose()
-                    }
-                }
-            }
-            .onAppear {
-                lat = String(format: "%.6f", model.targetWGS84.latitude)
-                lon = String(format: "%.6f", model.targetWGS84.longitude)
-                alt = String(format: "%.0f", model.altitude)
-            }
-        }
-    }
-}
-
-struct RelocSettingsView: View {
-    private enum ImportMode {
-        case batch
-        case single(RelocCredentialStore.CredentialKind)
-    }
-
-    @State private var status = RelocCredentialStore.shared.statusText
-    @State private var hasCredentials = RelocCredentialStore.shared.hasCredentials
-    @State private var certPath = RelocCredentialStore.shared.certificateURL?.path
-    @State private var keyPath = RelocCredentialStore.shared.identityURL?.path
-    @State private var validationMessage: String?
-    @State private var validationPassed = false
-    @State private var isImporterPresented = false
-    @State private var pendingImportMode: ImportMode = .batch
-    @State private var alertTitle = "提示"
-    @State private var alertMessage: String?
-
-    var body: some View {
-        Form {
-            Section {
-                HStack {
-                    Image(systemName: hasCredentials ? (validationPassed ? "checkmark.shield.fill" : "exclamationmark.shield.fill") : "exclamationmark.triangle.fill")
-                        .foregroundColor(hasCredentials ? (validationPassed ? .green : .orange) : .orange)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(status)
-                        if let validationMessage {
-                            Text(validationMessage)
-                                .font(.system(size: 11))
-                                .foregroundColor(validationPassed ? .green : .red)
-                        }
-                    }
-                }
-                Button {
-                    pendingImportMode = .batch
-                    isImporterPresented = true
                 } label: {
-                    Label("一键同时导入 (.p7b + .pk8)", systemImage: "doc.on.doc.fill")
+                    HStack(spacing: 4) {
+                        Image(systemName: model.routePreset.systemImage)
+                        Text(model.routePreset.title)
+                        Text("·")
+                        Text(RouteGeometry.formatSpeedKmh(model.routeSpeedMps))
+                            .font(.system(size: 11, design: .monospaced))
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.06))
+                    .clipShape(Capsule())
                 }
-                Button("单独导入 certificate.p7b") {
-                    pendingImportMode = .single(.certificate)
-                    isImporterPresented = true
+
+                Menu {
+                    ForEach(RouteLoopMode.allCases) { loop in
+                        Button {
+                            model.routeLoopMode = loop
+                        } label: {
+                            Label(loop.title, systemImage: loop.systemImage)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: model.routeLoopMode.systemImage)
+                        Text(model.routeLoopMode.title)
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.06))
+                    .clipShape(Capsule())
                 }
-                Button("单独导入 identity.pk8") {
-                    pendingImportMode = .single(.identity)
-                    isImporterPresented = true
+
+                Spacer(minLength: 0)
+
+                Button {
+                    showingRouteOptions = true
+                } label: {
+                    Label("参数", systemImage: "tune")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.blue)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.blue.opacity(0.10))
+                        .clipShape(Capsule())
                 }
-            } header: {
-                Text("MFi-v3 凭据")
-            } footer: {
-                Text("支持在文件选择器中同时选中 certificate.p7b 与 identity.pk8 一次性导入，或分别导入；也可放入 Documents/Reloc/MFi/。")
+                .buttonStyle(.plain)
             }
 
-            Section("当前路径") {
-                if let certPath {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("certificate.p7b").font(.system(size: 11, weight: .semibold))
-                        Text(certPath).font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary)
-                    }
-                }
-                if let keyPath {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("identity.pk8").font(.system(size: 11, weight: .semibold))
-                        Text(keyPath).font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary)
-                    }
-                }
-                if certPath == nil && keyPath == nil {
-                    Text("尚未导入任何凭据文件")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                }
-            }
-
-            Section {
-                Text("1. 开始定位后若系统位置未立即变化，可先点击界面上的「应用内重试」；仍未生效时点「去定位服务」开关一次再切回即可自动生效。\n2. 远距离（>15 km）定位建议只屏蔽 gs-loc.apple.com 与 gs-loc-cn.apple.com，不要屏蔽 ls.apple.com。\n3. 本插件仅用于开发调试，请遵守当地法律法规与目标服务条款。")
+            if !model.canStartRoute {
+                Text(model.routeCreationMode == .freehand
+                     ? "用手指在地图上直接画出轨迹（画回起点自动闭环）"
+                     : "点击地图依次添加起点与终点，自动沿真实道路规划")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
-            } header: {
-                Text("使用提示")
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-        }
-        .navigationTitle("定位凭据")
-        .navigationBarTitleDisplayMode(.inline)
-        .fileImporter(
-            isPresented: $isImporterPresented,
-            allowedContentTypes: [.data, .item],
-            allowsMultipleSelection: true
-        ) { result in
-            handleImportResult(result)
-        }
-        .alert(alertTitle, isPresented: Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
-        )) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text(alertMessage ?? "")
-        }
-        .onAppear { refreshState() }
-    }
-
-    private func refreshState() {
-        let store = RelocCredentialStore.shared
-        status = store.statusText
-        hasCredentials = store.hasCredentials
-        certPath = store.certificateURL?.path
-        keyPath = store.identityURL?.path
-        if store.hasCredentials {
-            do {
-                _ = try store.loadSignerOrThrow()
-                validationPassed = true
-                validationMessage = "证书与私钥格式及配对校验通过"
-            } catch {
-                validationPassed = false
-                validationMessage = "凭据校验失败：\(error.localizedDescription)"
-            }
-        } else {
-            validationPassed = false
-            validationMessage = nil
         }
     }
 
-    private func handleImportResult(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard !urls.isEmpty else { return }
-            var importedNames: [String] = []
-            var firstError: String?
+    private func routeCreationChip(_ mode: RouteCreationMode) -> some View {
+        let active = model.routeCreationMode == mode
+        return Button {
+            model.setRouteCreationMode(mode)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: mode.systemImage)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(mode.title)
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundColor(active ? .blue : .secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(active ? Color.blue.opacity(0.14) : Color.primary.opacity(0.06))
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
 
-            switch pendingImportMode {
-            case .single(let kind):
-                if let url = urls.first {
-                    do {
-                        _ = try RelocCredentialStore.shared.importFile(from: url, kind: kind)
-                        importedNames.append(kind.rawValue)
-                    } catch {
-                        firstError = error.localizedDescription
+    // MARK: Route Live Telemetry Strip (Running)
+
+    private var routeLiveTelemetryStrip: some View {
+        VStack(spacing: 8) {
+            if let p = model.trajectoryProgress {
+                ProgressView(value: p.progress)
+                    .tint(p.isCompleted ? .green : .blue)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(RouteGeometry.formatDistance(p.cumulativeTraveledMeters))
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            Text("/ \(RouteGeometry.formatDistance(p.targetTotalDistanceMeters ?? p.totalDistanceMeters))")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.secondary)
+                            if p.lapCount > 1 || p.targetLaps != nil {
+                                Text("第\(p.lapCount)圈")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.indigo)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.indigo.opacity(0.12))
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            Text(RouteGeometry.formatSpeedKmh(p.currentSpeedMps))
+                            if let pace = RouteGeometry.formatPacePerKm(p.currentSpeedMps), model.routePreset.usesPaceControl {
+                                Text("· \(pace)")
+                            }
+                            if p.isWaitingForStartLock {
+                                Text("· 等待锁点")
+                                    .foregroundColor(.orange)
+                            } else if p.isBriefStopping {
+                                Text("· 红绿灯短停")
+                                    .foregroundColor(.orange)
+                            } else if !p.isCompleted && p.currentSpeedMps > 0.2 {
+                                let rem = max(0, (p.targetTotalDistanceMeters ?? p.totalDistanceMeters) - p.cumulativeTraveledMeters)
+                                Text("· 剩 \(RouteGeometry.formatETA(seconds: rem / p.currentSpeedMps))")
+                            }
+                        }
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary)
                     }
-                }
-            case .batch:
-                for url in urls {
-                    let ext = url.pathExtension.lowercased()
-                    let name = url.lastPathComponent.lowercased()
-                    let kind: RelocCredentialStore.CredentialKind?
-                    if ext == "p7b" || name.contains("cert") {
-                        kind = .certificate
-                    } else if ext == "pk8" || name.contains("identity") || name.contains("key") {
-                        kind = .identity
-                    } else {
-                        kind = nil
-                    }
-                    if let kind {
-                        do {
-                            _ = try RelocCredentialStore.shared.importFile(from: url, kind: kind)
-                            importedNames.append(kind.rawValue)
-                        } catch {
-                            firstError = firstError ?? error.localizedDescription
+
+                    Spacer(minLength: 4)
+
+                    // 实时调速
+                    HStack(spacing: 6) {
+                        Button {
+                            model.setRouteSpeedKmh(model.routeSpeedKmh - model.routePreset.speedStepKmh)
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                                .font(.system(size: 20))
+                                .foregroundColor(.secondary)
+                        }
+                        Button {
+                            model.setRouteSpeedKmh(model.routeSpeedKmh + model.routePreset.speedStepKmh)
+                        } label: {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 20))
+                                .foregroundColor(.blue)
                         }
                     }
-                }
-                if importedNames.isEmpty && firstError == nil {
-                    firstError = "未识别到 .p7b 或 .pk8 文件（请确保文件名含 .p7b / .pk8，或使用下方「单独导入」）。"
+                    .buttonStyle(.plain)
                 }
             }
-
-            refreshState()
-            if let firstError {
-                alertTitle = "导入失败"
-                alertMessage = firstError
-            } else if !importedNames.isEmpty {
-                alertTitle = "导入成功"
-                alertMessage = "已导入：\(importedNames.joined(separator: "、"))"
-            }
-
-        case .failure(let error):
-            alertTitle = "导入失败"
-            alertMessage = error.localizedDescription
         }
+    }
+
+    // MARK: Joystick Control Strip
+
+    private var joystickControlStrip: some View {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(RouteTransportPreset.allCases) { preset in
+                    Button {
+                        model.setJoystickPreset(preset)
+                    } label: {
+                        Label(preset.title, systemImage: preset.systemImage)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: model.joystickPreset.systemImage)
+                    Text(model.joystickPreset.title)
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.primary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.primary.opacity(0.06))
+                .clipShape(Capsule())
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 6) {
+                Button {
+                    model.setJoystickSpeedKmh(model.joystickSpeedKmh - model.joystickPreset.speedStepKmh)
+                } label: {
+                    Image(systemName: "minus.circle.fill")
+                        .font(.system(size: 19))
+                        .foregroundColor(.secondary)
+                }
+
+                Text(String(format: "%.1f km/h", model.joystickSpeedKmh))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .frame(minWidth: 62)
+
+                Button {
+                    model.setJoystickSpeedKmh(model.joystickSpeedKmh + model.joystickPreset.speedStepKmh)
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.system(size: 19))
+                        .foregroundColor(.blue)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if model.isJoystickActive {
+                Button {
+                    model.toggleJoystickCruiseLock()
+                } label: {
+                    Image(systemName: model.joystickCruiseLocked ? "location.north.circle.fill" : "location.north.circle")
+                        .font(.system(size: 21))
+                        .foregroundColor(model.joystickCruiseLocked ? .green : .primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.joystickCruiseLocked ? "解除巡航锁定" : "锁定方向巡航")
+            }
+        }
+    }
+
+    // MARK: Primary Action Row
+
+    private var primaryActionRow: some View {
+        HStack(spacing: 8) {
+            if model.isRouteActive {
+                Button {
+                    model.toggleTrajectoryPause()
+                } label: {
+                    Image(systemName: model.isTrajectoryPaused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.primary)
+                        .frame(width: 50, height: 48)
+                        .background(Color.primary.opacity(0.09))
+                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.isTrajectoryPaused ? "继续轨迹" : "暂停轨迹")
+            }
+
+            Button {
+                if model.isRunning {
+                    model.stop()
+                } else {
+                    model.start()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if model.takeoverPhase.isTakingOver {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(0.85)
+                    } else {
+                        Image(systemName: primaryActionIcon)
+                            .font(.system(size: 15, weight: .bold))
+                    }
+                    Text(primaryActionTitle)
+                        .font(.system(size: 15, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 48)
+                .background(primaryActionBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .shadow(color: (model.isRunning ? Color.red : Color.blue).opacity(0.28), radius: 10, y: 4)
+            }
+            .buttonStyle(.plain)
+            .disabled(!model.isRunning && (!model.hasCredentials || (model.controlMode == .route && !model.canStartRoute)))
+            .opacity((!model.isRunning && (!model.hasCredentials || (model.controlMode == .route && !model.canStartRoute))) ? 0.5 : 1.0)
+        }
+    }
+
+    private var primaryActionIcon: String {
+        if model.isRunning { return "stop.fill" }
+        switch model.controlMode {
+        case .fixed: return "location.fill"
+        case .route: return "play.fill"
+        case .joystick: return "gamecontroller.fill"
+        }
+    }
+
+    private var primaryActionTitle: String {
+        if model.isRunning {
+            return "停止并恢复真实定位"
+        }
+        switch model.controlMode {
+        case .fixed: return "一键开始定位"
+        case .route: return model.canStartRoute ? "开始轨迹模拟" : "请先规划轨迹"
+        case .joystick: return "开始摇杆漫游"
+        }
+    }
+
+    private var primaryActionBackground: some View {
+        Group {
+            if model.isRunning {
+                LinearGradient(
+                    colors: [Color.red, Color(red: 0.85, green: 0.16, blue: 0.22)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            } else {
+                LinearGradient(
+                    colors: [Color.blue, Color.indigo],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+        }
+    }
+
+    // MARK: Non-Intrusive Inline Prompt
+
+    private struct InlinePrompt {
+        let icon: String
+        let color: Color
+        let text: String
+        let actionTitle: String?
+        let action: (() -> Void)?
+    }
+
+    private var inlinePrompt: InlinePrompt? {
+        if !model.hasCredentials {
+            return InlinePrompt(
+                icon: "key.slash.fill",
+                color: .orange,
+                text: "尚未导入 MFi 凭据，导入后即可一键定位",
+                actionTitle: "去导入"
+            ) {
+                showingSettings = true
+            }
+        }
+        if model.isRunning && model.takeoverPhase == .needsFarDistanceHelp {
+            return InlinePrompt(
+                icon: "location.slash.fill",
+                color: .orange,
+                text: "超过 15 km：去系统设置关一次「定位服务」，自动刷新后直接重开即生效",
+                actionTitle: "说明"
+            ) {
+                showingFarDistance = true
+            }
+        }
+        if model.isRunning && model.authorizationStatus == .authorizedWhenInUse {
+            return InlinePrompt(
+                icon: "location.slash.fill",
+                color: .orange,
+                text: "锁屏/后台持续定位需要「始终」定位权限",
+                actionTitle: "去开启"
+            ) {
+                model.openAppLocationSettings()
+            }
+        }
+        if let error = model.lastError {
+            return InlinePrompt(icon: "exclamationmark.circle.fill", color: .red, text: error, actionTitle: nil, action: nil)
+        }
+        return nil
+    }
+
+    // MARK: Toast
+
+    @ViewBuilder
+    private var toastOverlay: some View {
+        if let toast = model.toastMessage {
+            Text(toast)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(.white)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(Color.black.opacity(0.82))
+                .clipShape(Capsule())
+                .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+                .padding(.top, 58)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .animation(.easeInOut(duration: 0.2), value: model.toastMessage)
+        }
+    }
+
+    private func distanceText(_ meters: CLLocationDistance) -> String {
+        meters < 1000
+            ? "\(Int(meters.rounded())) m"
+            : String(format: "%.1f km", meters / 1000)
+    }
+}
+
+// MARK: - 360° Glass Joystick Pad
+
+struct RelocJoystickPad: View {
+    private struct DragVectorState: Equatable {
+        var isDragging = false
+        var offset: CGSize = .zero
+        var headingDegrees: Double?
+    }
+
+    let headingDegrees: Double
+    let isMoving: Bool
+    let isCruiseLocked: Bool
+    let isWaitingForLock: Bool
+    let onVectorChange: (_ magnitude: Double, _ headingDegrees: Double?) -> Void
+
+    @GestureState private var dragState = DragVectorState()
+
+    private let outerDiameter: CGFloat = 134
+    private let knobDiameter: CGFloat = 48
+    private var maxRadius: CGFloat { (outerDiameter - knobDiameter) * 0.5 }
+    private var activeHeadingDegrees: Double { dragState.headingDegrees ?? headingDegrees }
+    private var accent: Color { .blue }
+    private var lockedColor: Color { .green }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(.regularMaterial)
+                .frame(width: outerDiameter, height: outerDiameter)
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            isCruiseLocked
+                                ? lockedColor.opacity(0.8)
+                                : (dragState.isDragging ? accent.opacity(0.65) : Color.white.opacity(0.32)),
+                            lineWidth: isCruiseLocked || dragState.isDragging ? 2.0 : 0.9
+                        )
+                )
+                .shadow(color: .black.opacity(0.20), radius: 14, y: 5)
+
+            Circle()
+                .strokeBorder(Color.secondary.opacity(0.18), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                .frame(width: outerDiameter * 0.56, height: outerDiameter * 0.56)
+
+            if dragState.isDragging || isCruiseLocked || isMoving {
+                Image(systemName: "arrowtriangle.up.fill")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(isCruiseLocked ? lockedColor : accent)
+                    .offset(y: -(outerDiameter * 0.5 - 8))
+                    .rotationEffect(.degrees(activeHeadingDegrees))
+            }
+
+            Text("N")
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundColor(Color.secondary.opacity(0.85))
+                .offset(y: -(outerDiameter * 0.36))
+            Text("S")
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundColor(Color.secondary.opacity(0.65))
+                .offset(y: outerDiameter * 0.36)
+            Text("W")
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundColor(Color.secondary.opacity(0.65))
+                .offset(x: -(outerDiameter * 0.36))
+            Text("E")
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundColor(Color.secondary.opacity(0.65))
+                .offset(x: outerDiameter * 0.36)
+
+            Circle()
+                .fill(
+                    LinearGradient(
+                        colors: isCruiseLocked
+                            ? [lockedColor, Color(red: 0.08, green: 0.62, blue: 0.42)]
+                            : [accent, Color.indigo],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .frame(width: knobDiameter, height: knobDiameter)
+                .overlay(
+                    Image(systemName: isCruiseLocked ? "location.north.fill" : "safari.fill")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundColor(.white)
+                        .rotationEffect(.degrees(isCruiseLocked ? activeHeadingDegrees : 0))
+                )
+                .overlay(
+                    Circle().strokeBorder(Color.white.opacity(0.45), lineWidth: 1.2)
+                )
+                .shadow(color: (isCruiseLocked ? lockedColor : accent).opacity(0.38), radius: 8, y: 3)
+                .offset(dragState.offset)
+                .animation(
+                    dragState.isDragging ? nil : .spring(response: 0.24, dampingFraction: 0.72),
+                    value: dragState.offset
+                )
+                .opacity(isWaitingForLock ? 0.55 : 1.0)
+        }
+        .contentShape(Circle())
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 0)
+                .updating($dragState) { value, state, _ in
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    let dist = hypot(dx, dy)
+                    let clampedDist = min(maxRadius, dist)
+                    let angleRad = atan2(dx, -dy)
+                    let clampedX = sin(angleRad) * clampedDist
+                    let clampedY = -cos(angleRad) * clampedDist
+                    let magnitude = Double(clampedDist / max(1, maxRadius))
+                    let headingDeg = ((angleRad * 180.0 / .pi) + 360.0).truncatingRemainder(dividingBy: 360.0)
+                    state = DragVectorState(
+                        isDragging: true,
+                        offset: CGSize(width: clampedX, height: clampedY),
+                        headingDegrees: magnitude > 0.04 ? headingDeg : nil
+                    )
+                }
+                .onChanged { value in
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    let clampedDist = min(maxRadius, hypot(dx, dy))
+                    let angleRad = atan2(dx, -dy)
+                    let magnitude = Double(clampedDist / max(1, maxRadius))
+                    let headingDeg = ((angleRad * 180.0 / .pi) + 360.0).truncatingRemainder(dividingBy: 360.0)
+                    onVectorChange(magnitude, magnitude > 0.04 ? headingDeg : nil)
+                }
+        )
+        .onChange(of: dragState.isDragging) { dragging in
+            if dragging {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else {
+                onVectorChange(0.0, nil)
+            }
+        }
+        .environment(\.layoutDirection, .leftToRight)
     }
 }

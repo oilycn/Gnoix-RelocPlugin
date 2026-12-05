@@ -1,69 +1,43 @@
-# Gnoix-RelocPlugin
+# RelocPlugin
 
-[Gnoix](https://github.com/oilycn/Gnoix) 的运行时虚拟定位插件（`.gnoixplugin`），基于 [Reloc](https://github.com/Reukix/Reloc) 的核心实现（CoreAccessories 虚拟外设 + iAP2 + MFi-v3 + NMEA）。
+Gnoix 的运行时定位插件，基于 [Reloc](https://github.com/Reukix/Reloc) 的核心实现（CoreAccessories 虚拟外设 + iAP2 + MFi-v3 + NMEA）。
 
-## 功能特性
+## 使用条件
 
-- **多种选点方式**：地图选点 / 地点搜索 / 手动输入 WGS-84 坐标与海拔
-- **坐标系纠偏**：中国大陆 GCJ-02 ↔ WGS-84 自动纠偏
-- **虚拟外设定位**：基于 CoreAccessories 虚拟外设注入 NMEA 定位数据，支持后台保活与协议日志查看
-- **快速恢复**：一键停止模拟并恢复真实定位
-
-## 安装插件
-
-1. 前往本仓库 [Releases](https://github.com/oilycn/Gnoix-RelocPlugin/releases) 下载 `RelocPlugin.gnoixplugin`；
-2. 打开 Gnoix → **设置 → 插件管理 → 从文件导入插件**，选择下载的 `RelocPlugin.gnoixplugin`；
-   （或直接将解压后的 `RelocPlugin.framework` 放入「文件 → 我的 iPhone → Gnoix → Plugins」）
-3. 彻底关闭并重新打开 Gnoix，插件即会使用当前自签证书自动重签并加载。
-
-> **权限提示**：如需后台持续定位，请在系统 **设置 → 隐私与安全性 → 定位服务 → Gnoix** 中将定位权限设为「始终」并开启「精确位置」。
-
-## MFi-v3 凭据说明
-
-虚拟外设定位需要合法的 Apple MFi-v3 凭据：
+需要合法的 MFi-v3 凭据：
 
 - `certificate.p7b`
 - `identity.pk8`
 
-**本仓库源码与 Release 发布的 `.gnoixplugin` 均不包含任何 MFi 凭据。** 可通过以下任一方式自行提供：
+凭据不随插件分发。可以通过以下任一方式提供：
 
-1. **App 内导入（推荐）**：在 Gnoix 的「设置 → 定位凭据」页面分别导入 `certificate.p7b` 与 `identity.pk8`（保存至插件沙盒 `Application Support/GnoixPlugins/Reloc/MFi/`）；
-2. **文件目录放入**：放入宿主沙盒 `Documents/Reloc/MFi/`；
-3. **自行编译打入**：将凭据放入 `Resources/MFi/` 后在 Gnoix 主工程中重新编译。
+1. 放在 `RelocPlugin/Resources/MFi/` 后重新构建；
+2. 宿主沙盒 `Documents/Reloc/MFi/`；
+3. 插件内「定位凭据」设置页导入（保存到 Application Support）。
 
-未提供凭据时，插件可以正常加载并浏览界面，但「开始定位」会提示缺少凭据。
+没有凭据时，插件可以加载并显示页面，但「开始定位」会失败。
 
-> ⚠️ **安全与合规提醒**：不要把从第三方 IPA 中提取的 MFi 凭据随插件公开分发。这些凭据属于 Apple MFi 体系，Apple 随时可以撤销；公开发布前请确保不要将凭据打入插件包或提交至公开仓库。
+> ⚠️ 不要把从第三方 IPA 中提取的 MFi 凭据随插件公开分发。  
+> 这些凭据属于 Apple MFi 体系，Apple 可以撤销；仅建议在本机调试使用。  
+> 公开发布前请使用你自己合法取得的凭据，或不要把凭据打进 IPA。
 
-## 从源码构建
+## 功能
 
-本插件遵循 Gnoix 插件契约（`GnoixPluginKit`，API v1），在 Gnoix 主工程中编译打包：
+- **全屏沉浸式地图**：标准 / 卫星 / 混合地图切换、地点搜索、搜索栏直接粘贴 WGS-84 坐标跳转、中国大陆 GCJ-02 ↔ WGS-84 自动纠偏
+- **定点定位**：一键定位、运行中实时切换坐标、海拔调节、静止微抖动防检测、后台蓝标/灵动岛隐藏开关
+- **轨迹模拟（完整补齐 Reloc 核心）**：
+  - 贴路规划（自动调用 Apple Maps 沿真实道路生成路线并补齐地形海拔）
+  - 手绘轨迹（直接在地图画线，支持多段续画与自动闭合环线检测）
+  - 步行 / 跑步 / 骑行 / 驾车四档预设、配速与速度实时调节、单次 / 折返 / 闭合循环、目标里程与目标圈数、起点进度调节、拟真配速波动与弯道减速、模拟红绿灯短停
+  - 运行中暂停/继续、实时变速、里程/配速/圈数/ETA 实时遥测
+- **360° 虚拟摇杆漫游**：四档速度、实时调速、一键方向锁定巡航
+- **地点收藏、历史记录、路线库与 GPX 1.0/1.1 导入导出**
+- **一键自动接管 & 免手动关定位优化**：
+  - 多阶段自动接管引擎（5 Hz 快速突发 → 自动卡尔曼重置 → CoreLocation 订阅脉冲 → iAP2 链路重建），中途回弹自动自愈，无需手动点击重试
+  - 15–80 km **智能接力跃迁**：未配防回弹规则时自动分段跨越 15 km 限制，无需手动关闭系统定位服务
+  - 内置 Surge / Shadowrocket / Loon / Clash / Stash / Quantumult X 防回弹规则检测、复制与模块导出（仅屏蔽 `gs-loc`，不影响 Apple 地图）
+- 停止并恢复真实定位
 
-1. 将本仓库内容放置于 Gnoix 主工程的 `RelocPlugin/` 目录，`RelocPlugin-Info.plist` 放置于 `PluginSupport/RelocPlugin-Info.plist`；
-2. 在 Gnoix 根目录执行插件打包脚本：
+## 许可证
 
-```bash
-./scripts/build_plugins.sh RelocPlugin
-```
-
-构建完成后将在 `dist/plugins/RelocPlugin.gnoixplugin` 生成自包含插件包。
-
-## 目录结构
-
-```text
-.
-├── RelocPlugin-Info.plist          # 插件元信息（ID、入口类、API 版本）
-├── Resources/
-│   └── MFi/.gitkeep                # 本地构建时可选放置 MFi 凭据（已加入 .gitignore）
-└── Sources/
-    ├── Core/
-    │   ├── ObjC/                   # ASN.1 DER、iAP2、MFi 签名、虚拟外设传输层
-    │   └── Swift/                  # 外设定位会话、NMEA 生成、轨迹/摇杆驱动、后台保活
-    ├── Plugin/                     # GnoixPluginKit 接入与 MFi 凭据管理
-    └── UI/                         # 地图选点与定位控制界面
-```
-
-## 致谢与许可证
-
-- 核心协议与虚拟外设定位实现来自 [Reukix/Reloc](https://github.com/Reukix/Reloc)。
-- 本项目按 **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)** 开源，详见 [LICENSE](./LICENSE)。分发包含本插件的构建产物时，请遵守 AGPL-3.0 的源码提供义务。
+核心代码来自 Reloc，按 **AGPL-3.0-only** 分发。分发包含本插件的 IPA 时，需要遵守 AGPL 的源码提供义务。详见 `LICENSE`。

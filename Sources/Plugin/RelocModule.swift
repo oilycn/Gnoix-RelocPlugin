@@ -25,11 +25,7 @@ public final class RelocModule: GnoixModule {
         return AnyView(RelocRootView())
     }
 
-    public func moduleDidActivate() {
-        context?.logger.log("定位模块已激活", level: .info, tag: "Reloc")
-    }
+    public func moduleDidActivate() {}
 
-    public func moduleDidDeactivate() {
-        context?.logger.log("定位模块已挂起（会话继续在后台运行）", level: .info, tag: "Reloc")
-    }
+    public func moduleDidDeactivate() {}
 }

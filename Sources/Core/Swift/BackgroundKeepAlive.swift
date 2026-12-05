@@ -416,10 +416,11 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
 
     @objc private func handleDidEnterBackground() {
         guard isActive else { return }
+        // 总是申请一个短暂后台任务桥接，确保用户切去系统设置关闭「定位服务」的瞬间进程不被挂起，
+        // 从而能在后台自动完成虚拟外设刷新并发送「现在可以重新打开定位」的本地通知。
+        renewBackgroundTask(name: "Reloc.BackgroundTransition")
         if locationSubscriptionActive {
             startBackgroundLocation(forceRestart: false)
-        } else {
-            renewBackgroundTask(name: "Reloc.BackgroundTransition")
         }
         emitStatus("app_background", appStateOverride: "background")
     }
@@ -448,6 +449,9 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
                 && (newStatus == .authorizedAlways || newStatus == .authorizedWhenInUse)
             self.lastAuthStatus = newStatus
             if newStatus == .denied || newStatus == .restricted {
+                // 系统定位被关闭瞬间立即申请后台保活桥接，避免失活导致无法在后台重建虚拟外设
+                self.keepTransientTaskActive = true
+                self.renewBackgroundTask(name: "Reloc.LocationOffAutoRefresh")
                 self.isLocationUpdating = false
                 self.invalidateBackgroundActivitySession()
             } else if recovered {

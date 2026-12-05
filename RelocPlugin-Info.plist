@@ -26,5 +26,7 @@
 	<string>GnoixRelocPlugin</string>
 	<key>GnoixPluginAPIVersion</key>
 	<integer>1</integer>
+	<key>GnoixPluginUpdateURL</key>
+	<string>https://api.github.com/repos/oilycn/Gnoix-RelocPlugin/releases/latest</string>
 </dict>
 </plist>
